@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Farmacias de turno · Campana</title>
+<style>
+:root{--bg:#f4f7f6;--card:#fff;--ink:#16302b;--mute:#5d726d;--line:#d9e4e1;--brand:#0f7b6c;--brand-ink:#fff;--warn:#9a5b00;--warn-bg:#fff3d6;--ok-bg:#dff5ee;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1a18;--card:#162623;--ink:#e6f1ee;--mute:#9bb2ac;--line:#27403b;--brand:#2fbfa8;--brand-ink:#06201b;--warn:#ffcf70;--warn-bg:#3a2c0c;--ok-bg:#12372f;--bad:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:980px;margin:0 auto;padding:20px 16px 48px}
+h1{margin:0;font-size:1.6rem}
+.sub{color:var(--mute);margin:4px 0 0}
+.status{display:inline-block;margin-top:10px;padding:4px 10px;border-radius:99px;font-size:.85rem;background:var(--ok-bg)}
+.status.warn{background:var(--warn-bg);color:var(--warn)}
+.search{margin:20px 0;padding:16px;background:var(--card);border:1px solid var(--line);border-radius:14px}
+.search label{display:block;font-weight:600;margin-bottom:8px}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row input{flex:1 1 260px;padding:11px 12px;font-size:1rem;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+button,.btn{cursor:pointer;border:0;border-radius:10px;padding:11px 16px;font-size:.95rem;font-weight:600;background:var(--brand);color:var(--brand-ink);text-decoration:none;display:inline-block}
+button.alt,.btn.alt{background:transparent;color:var(--brand);border:1px solid var(--brand)}
+.msg{margin-top:10px;font-size:.92rem;color:var(--mute);min-height:1.2em}
+.msg.err{color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}
+.card.best{border:2px solid var(--brand)}
+.card .head{padding:14px 16px 8px}
+.badge{display:inline-block;font-size:.75rem;font-weight:700;letter-spacing:.03em;text-transform:uppercase;background:var(--brand);color:var(--brand-ink);padding:2px 9px;border-radius:99px;margin-bottom:6px}
+.card h2{margin:0;font-size:1.2rem}
+.addr{color:var(--mute);margin:2px 0}
+.dist{font-weight:700;margin:6px 0 0}
+.dist small{font-weight:400;color:var(--mute)}
+iframe{width:100%;height:240px;border:0;display:block;background:var(--line)}
+.actions{display:flex;gap:8px;flex-wrap:wrap;padding:12px 16px 16px}
+.actions .btn{padding:9px 13px;font-size:.88rem}
+footer{margin-top:28px;color:var(--mute);font-size:.82rem}
+footer a{color:var(--brand)}
+details{margin-top:10px}
+pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:.78rem}
+</style>
+</head>
+<body>
+<main>
+  <h1>💊 Farmacias de turno · Campana</h1>
+  <p class="sub" id="fecha">Cargando…</p>
+  <span class="status" id="estado">Buscando datos actualizados…</span>
+
+  <section class="search">
+    <label for="dir">¿Dónde estás? Escribí tu dirección</label>
+    <div class="row">
+      <input id="dir" type="text" placeholder="Ej: Rivadavia 500" autocomplete="street-address">
+      <button id="buscar">Buscar la más cercana</button>
+      <button id="gps" class="alt" title="Usar la ubicación del dispositivo">📍 Usar mi ubicación</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </section>
+
+  <section class="grid" id="lista"></section>
+
+  <footer>
+    Datos tomados de <a href="https://www.campananoticias.com/farmacias.php" target="_blank" rel="noopener">Campana Noticias</a>; se vuelven a pedir cada vez que abrís esta página.
+    La distancia es en línea recta y aproximada; con tu dirección cargada, cada mapa muestra además la ruta real desde ahí.
+    Conviene llamar antes de ir para confirmar que esté abierta.
+    <details><summary>Detalles técnicos (para diagnóstico)</summary><pre id="diag">—</pre></details>
+  </footer>
+</main>
+
+<script>
+(function(){
+'use strict';
+
+/* ---------- Configuración ---------- */
+var SOURCE = 'https://www.campananoticias.com/farmacias.php';
+var CIUDAD = 'Campana, Buenos Aires, Argentina';
+var CENTRO = {lat:-34.165, lon:-58.96};
+var PROXIES = [
+  ['corsproxy.io', function(u){return 'https://corsproxy.io/?url=' + encodeURIComponent(u);}],
+  ['allorigins',   function(u){return 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u);}],
+  ['codetabs',     function(u){return 'https://api.codetabs.com/v1/proxy/?quest=' + encodeURIComponent(u);}],
+  ['thingproxy',   function(u){return 'https://thingproxy.freeboard.io/fetch/' + u;}]
+];
+
+/* Último dato conocido (respaldo si no se puede leer la web) */
+var SNAPSHOT = {
+  iso:'2026-12-19', texto:'Sábado 19 de Diciembre de 2026',
+  farmacias:[
+    {nombre:'Alvarez',     dir:'Colectora Norte 2858', tel:'663557'},
+    {nombre:'Di Pasquale', dir:'Ameghino 825',         tel:'423350'},
+    {nombre:'Matulich',    dir:'Sarmiento 800',        tel:'421825'},
+    {nombre:'San Martin',  dir:'San Martín 298',       tel:'424644'}
+  ]
+};
+
+/* ---------- Utilidades ---------- */
+var $ = function(id){return document.getElementById(id);};
+var diag=[]; function log(s){diag.push(s); $('diag').textContent=diag.join('\n');}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+function lsGet(k){try{return JSON.parse(localStorage.getItem(k));}catch(e){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
+function hoyISO(){var d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function titulo(s){return s.toLowerCase().replace(/(^|\s)\S/g,function(c){return c.toUpperCase();});}
+function haversine(a,b){
+  var R=6371,rad=Math.PI/180,dLat=(b.lat-a.lat)*rad,dLon=(b.lon-a.lon)*rad;
+  var x=Math.sin(dLat/2)*Math.sin(dLat/2)+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin(dLon/2)*Math.sin(dLon/2);
+  return 2*R*Math.asin(Math.sqrt(x));
+}
+function fmtDist(km){return km<1 ? Math.round(km*1000)+' m' : km.toFixed(1).replace('.',',')+' km';}
+function tieneCiudad(s){return /campana|c[aá]rdales|z[aá]rate|escobar|gar[ií]n/i.test(s);}
+function conCiudad(s){return tieneCiudad(s)?s:s+', '+CIUDAD;}
+function mapsQ(dir){return encodeURIComponent(conCiudad(dir));}
+function msg(t,err){var m=$('msg');m.className='msg'+(err?' err':'');m.textContent=t;}
+
+/* ---------- Lectura de la web ---------- */
+var MESES={enero:1,febrero:2,marzo:3,abril:4,mayo:5,junio:6,julio:7,agosto:8,septiembre:9,setiembre:9,octubre:10,noviembre:11,diciembre:12};
+
+function parsear(html){
+  var doc=new DOMParser().parseFromString(html,'text/html');
+  var texto=(doc.body?doc.body.textContent:html).replace(/\s+/g,' ');
+  var iso=null,textoFecha=null;
+  var f=texto.match(/(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\s+(\d{1,2})\s+de\s+([a-zñáéíóú]+)\s+de\s+(\d{4})/i);
+  if(f && MESES[f[3].toLowerCase()]){
+    iso=f[4]+'-'+String(MESES[f[3].toLowerCase()]).padStart(2,'0')+'-'+String(f[2]).padStart(2,'0');
+    textoFecha=f[0];
+  }
+  var h=/farmacias de turno/i.exec(texto);
+  var seg=h?texto.slice(h.index+h[0].length):texto;
+  var v=seg.search(/\bVolver\b/); if(v>=0) seg=seg.slice(0,v);
+  var re=/([^📍☎]+?)\s*📍\s*([^☎]+?)\s*☎\s*(?:Tel[:.]?)?\s*([0-9][0-9 \-\/()]*[0-9])/g, m, out=[];
+  while((m=re.exec(seg))){ out.push({nombre:titulo(m[1].trim()), dir:m[2].trim(), tel:m[3].trim()}); }
+  return {iso:iso, texto:textoFecha, farmacias:out};
+}
+
+async function traerConTimeout(url,ms){
+  var ctrl=new AbortController(), t=setTimeout(function(){ctrl.abort();},ms);
+  try{
+    var r=await fetch(url,{signal:ctrl.signal});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return await r.text();
+  } finally {clearTimeout(t);}
+}
+
+async function leerWeb(){
+  var url=SOURCE+'?_='+Date.now();
+  for(var i=0;i<PROXIES.length;i++){
+    try{
+      var html=await traerConTimeout(PROXIES[i][1](url),9000);
+      var d=parsear(html);
+      if(d.farmacias.length){log('Web: OK vía '+PROXIES[i][0]+' ('+d.farmacias.length+' farmacias)');return d;}
+      log('Web: '+PROXIES[i][0]+' respondió pero no encontré farmacias en el texto');
+    }catch(e){log('Web: '+PROXIES[i][0]+' falló ('+(e&&e.message||e)+')');}
+  }
+  return null;
+}
+
+/* ---------- Geocodificación (solo para calcular distancias): Nominatim y, de respaldo, Photon ---------- */
+var cola=Promise.resolve();
+function enCola(fn){var p=cola.then(fn);cola=p.catch(function(){});return p;}
+
+function geoNominatim(q){
+  return enCola(async function(){
+    var url='https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=ar&viewbox=-59.30,-33.95,-58.70,-34.45&q='+encodeURIComponent(q);
+    var r=await fetch(url,{headers:{'Accept':'application/json'}});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    var j=await r.json(); await sleep(1100);
+    return j&&j[0]?{lat:+j[0].lat,lon:+j[0].lon}:null;
+  });
+}
+async function geoPhoton(q){
+  var url='https://photon.komoot.io/api/?limit=1&lat=-34.165&lon=-58.96&bbox=-59.30,-34.45,-58.70,-33.95&q='+encodeURIComponent(q);
+  var r=await fetch(url); if(!r.ok) throw new Error('HTTP '+r.status);
+  var j=await r.json(); var c=j&&j.features&&j.features[0]&&j.features[0].geometry.coordinates;
+  return c?{lat:+c[1],lon:+c[0]}:null;
+}
+
+function variantes(dir){
+  var base=dir.trim(), out=[];
+  out.push({q:conCiudad(base),aprox:false});
+  var sinIni=base.replace(/^\s*(?:[A-Za-zÁÉÍÓÚáéíóú]{1,2}\.\s*)+/,'');   // "O. Saavedra 321" -> "Saavedra 321"
+  if(sinIni && sinIni!==base) out.push({q:conCiudad(sinIni),aprox:false});
+  var calle=sinIni.replace(/\s+\d+.*$/,'');
+  if(calle && calle!==sinIni) out.push({q:conCiudad(calle),aprox:true});
+  return out;
+}
+
+var geoFallos=0, geoVacios=0;
+async function geocodificar(dir){
+  var key='geo3:'+dir.toLowerCase();
+  var c=lsGet(key); if(c) return c;
+  var vs=variantes(dir);
+  for(var i=0;i<vs.length;i++){
+    var motores=[['Nominatim',geoNominatim],['Photon',geoPhoton]];
+    for(var k=0;k<motores.length;k++){
+      try{
+        var r=await motores[k][1](vs[i].q);
+        if(r && haversine(r,CENTRO)<40){
+          r.aprox=vs[i].aprox; lsSet(key,r);
+          log('Geo: "'+dir+'" → '+motores[k][0]+' ('+vs[i].q+')'+(r.aprox?' solo calle':''));
+          return r;
+        }
+        geoVacios++;
+        log('Geo: '+motores[k][0]+' sin resultado para "'+vs[i].q+'"');
+      }catch(e){geoFallos++;log('Geo: '+motores[k][0]+' falló para "'+vs[i].q+'" ('+(e&&e.message||e)+')');}
+    }
+  }
+  return null;
+}
+
+/* ---------- Estado y render ---------- */
+var datos=SNAPSHOT, origen=null;   // origen = {texto, lat?, lon?}
+
+function armarLista(){
+  var lista=datos.farmacias.map(function(f,i){return Object.assign({idx:i},f);});
+  if(origen && origen.lat!=null){
+    lista.forEach(function(f){f.km=f.pos?haversine(origen,f.pos):null;});
+    lista.sort(function(a,b){
+      if(a.km==null&&b.km==null) return a.idx-b.idx;
+      if(a.km==null) return 1; if(b.km==null) return -1;
+      return a.km-b.km;
+    });
+  }
+  return lista;
+}
+
+function render(){
+  var lista=armarLista(), conCoords=origen&&origen.lat!=null;
+  $('lista').innerHTML=lista.map(function(f,i){
+    var mejor=conCoords&&i===0&&f.km!=null;
+    var destino=mapsQ(f.dir);
+    var org=origen?encodeURIComponent(origen.texto):'';
+    // con dirección cargada, el mapa muestra la ruta desde ahí; si no, solo la ubicación de la farmacia
+    var embed=origen
+      ? 'https://maps.google.com/maps?saddr='+org+'&daddr='+destino+'&hl=es&output=embed'
+      : 'https://maps.google.com/maps?q='+destino+'&z=16&hl=es&output=embed';
+    var comoLlegar='https://www.google.com/maps/dir/?api=1&destination='+destino+(origen?'&origin='+org:'');
+    var dist='';
+    if(conCoords){
+      dist=f.km!=null
+        ? '<p class="dist">'+fmtDist(f.km)+' <small>en línea recta'+(f.aprox?' (aprox.: ubiqué solo la calle)':'')+'</small></p>'
+        : '<p class="dist"><small>No pude ubicar esta dirección para medir la distancia</small></p>';
+    }
+    return '<article class="card'+(mejor?' best':'')+'">'
+      +'<div class="head">'+(mejor?'<span class="badge">La más cercana</span><br>':'')
+      +'<h2>'+esc(f.nombre)+'</h2>'
+      +'<p class="addr">📍 '+esc(f.dir)+'</p>'
+      +'<p class="addr">☎ '+esc(f.tel)+'</p>'+dist+'</div>'
+      +'<iframe title="Mapa de '+esc(f.nombre)+'" loading="lazy" allowfullscreen src="'+embed+'"></iframe>'
+      +'<div class="actions">'
+      +'<a class="btn" target="_blank" rel="noopener" href="'+comoLlegar+'">'+(origen?'Cómo llegar desde mi ubicación':'Cómo llegar')+'</a>'
+      +'<a class="btn alt" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query='+destino+'">Abrir en Google Maps</a>'
+      +'<a class="btn alt" href="tel:'+esc(f.tel.replace(/[^\d+]/g,''))+'">Llamar</a>'
+      +'</div></article>';
+  }).join('');
+}
+
+function pintarCabecera(fuente){
+  $('fecha').textContent='Turno del '+(datos.texto||datos.iso||'día')+' · '+datos.farmacias.length+' farmacias';
+  var est=$('estado'), actual=datos.iso===hoyISO();
+  if(fuente==='web' && actual){est.className='status';est.textContent='✓ Actualizado desde la web hoy';}
+  else if(fuente==='web'){est.className='status warn';est.textContent='⚠ La web todavía muestra el turno de otra fecha: confirmá por teléfono';}
+  else if(actual){est.className='status warn';est.textContent='No pude leer la web ahora; muestro el último dato guardado de hoy';}
+  else {est.className='status warn';est.textContent='⚠ No pude leer la web y el dato guardado es de otra fecha: puede estar desactualizado';}
+}
+
+var ubicando=null;
+function ubicarFarmacias(){
+  if(ubicando) return ubicando;
+  ubicando=(async function(){
+    var fs=datos.farmacias;
+    for(var i=0;i<fs.length;i++){
+      if(fs[i].pos) continue;
+      var p=await geocodificar(fs[i].dir);
+      if(p){fs[i].pos={lat:p.lat,lon:p.lon};fs[i].aprox=!!p.aprox;}
+    }
+  })().then(function(){ubicando=null;},function(){ubicando=null;});
+  return ubicando;
+}
+
+async function buscar(pos,texto){
+  origen={texto:texto};
+  if(pos){origen.lat=pos.lat;origen.lon=pos.lon;}
+  render();   // los mapas pasan a mostrar la ruta desde tu ubicación
+  if(!pos){
+    msg('No pude calcular cuál queda más cerca (el buscador de direcciones no respondió), pero cada mapa muestra la ruta y la distancia desde tu dirección.',true);
+    return;
+  }
+  msg('Calculando distancias…');
+  await ubicarFarmacias();
+  render();
+  var sin=datos.farmacias.filter(function(f){return !f.pos;}).length;
+  if(sin===datos.farmacias.length) msg('No pude medir distancias, pero cada mapa muestra la ruta desde tu ubicación.',true);
+  else msg(sin?('No pude ubicar '+sin+' farmacia(s); aparecen al final.'):'Listo: ordenadas de la más cercana a la más lejana.');
+}
+
+async function porDireccion(){
+  var dir=$('dir').value.trim();
+  if(!dir){msg('Escribí una dirección primero.',true);return;}
+  msg('Buscando tu dirección…');
+  geoFallos=0; geoVacios=0;
+  var p=await geocodificar(dir);
+  buscar(p,conCiudad(dir));
+}
+
+function porGPS(){
+  if(!navigator.geolocation){msg('Este navegador no permite usar la ubicación.',true);return;}
+  msg('Pidiendo tu ubicación…');
+  navigator.geolocation.getCurrentPosition(
+    function(g){buscar({lat:g.coords.latitude,lon:g.coords.longitude},g.coords.latitude+','+g.coords.longitude);},
+    function(){msg('No pude obtener la ubicación. Escribí tu dirección a mano.',true);},
+    {enableHighAccuracy:true,timeout:10000}
+  );
+}
+
+/* ---------- Arranque ---------- */
+$('buscar').addEventListener('click',porDireccion);
+$('dir').addEventListener('keydown',function(e){if(e.key==='Enter')porDireccion();});
+$('gps').addEventListener('click',porGPS);
+
+(async function init(){
+  var guardado=lsGet('farmacias:ultimo');
+  if(guardado&&guardado.farmacias&&guardado.farmacias.length) datos=guardado;
+  pintarCabecera(null); render();
+  ubicarFarmacias();                       // en segundo plano, para tener las distancias listas
+  var web=await leerWeb();
+  if(web){
+    await (ubicando||Promise.resolve());
+    var firma=function(d){return d.farmacias.map(function(f){return f.nombre+'|'+f.dir+'|'+f.tel;}).join(';');};
+    lsSet('farmacias:ultimo',web);
+    if(firma(web)===firma(datos)){datos.iso=web.iso;datos.texto=web.texto;}   // mismas farmacias: no recargo los mapas
+    else {datos=web; render(); ubicarFarmacias();}
+    pintarCabecera('web');
+  } else pintarCabecera(null);
+})();
+})();
+</script>
+</body>
+</html>
