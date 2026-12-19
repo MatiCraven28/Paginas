@@ -60,7 +60,7 @@ pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);bor
 
   <footer>
     Datos tomados de <a href="https://www.campananoticias.com/farmacias.php" target="_blank" rel="noopener">Campana Noticias</a>; se vuelven a pedir cada vez que abrís esta página.
-    Los kilómetros se calculan por recorrido en auto (OSRM, datos de OpenStreetMap) y pueden diferir un poco de lo que marca Google; con tu dirección cargada, cada mapa muestra además la ruta desde ahí.
+    Los kilómetros y minutos son por recorrido en auto, calculados con Google Maps; con tu dirección cargada, cada mapa muestra además la ruta desde ahí.
     Conviene llamar antes de ir para confirmar que esté abierta.
     <details><summary>Detalles técnicos (para diagnóstico)</summary><pre id="diag">—</pre></details>
   </footer>
@@ -71,9 +71,12 @@ pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);bor
 'use strict';
 
 /* ---------- Configuración ---------- */
+// Clave de Google Maps Platform (API de JavaScript de Maps + Routes API), restringida a este sitio.
+// Sin clave la página funciona igual, pero no puede ordenar las farmacias por cercanía.
+var GOOGLE_API_KEY = '';
+
 var SOURCE = 'https://www.campananoticias.com/farmacias.php';
 var CIUDAD = 'Campana, Buenos Aires, Argentina';
-var CENTRO = {lat:-34.165, lon:-58.96};
 var PROXIES = [
   ['corsproxy.io', function(u){return 'https://corsproxy.io/?url=' + encodeURIComponent(u);}],
   ['allorigins',   function(u){return 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u);}],
@@ -96,16 +99,10 @@ var SNAPSHOT = {
 var $ = function(id){return document.getElementById(id);};
 var diag=[]; function log(s){diag.push(s); $('diag').textContent=diag.join('\n');}
 function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
 function lsGet(k){try{return JSON.parse(localStorage.getItem(k));}catch(e){return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
 function hoyISO(){var d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
 function titulo(s){return s.toLowerCase().replace(/(^|\s)\S/g,function(c){return c.toUpperCase();});}
-function haversine(a,b){
-  var R=6371,rad=Math.PI/180,dLat=(b.lat-a.lat)*rad,dLon=(b.lon-a.lon)*rad;
-  var x=Math.sin(dLat/2)*Math.sin(dLat/2)+Math.cos(a.lat*rad)*Math.cos(b.lat*rad)*Math.sin(dLon/2)*Math.sin(dLon/2);
-  return 2*R*Math.asin(Math.sqrt(x));
-}
 function fmtDist(km){return km<1 ? Math.round(km*1000)+' m' : km.toFixed(1).replace('.',',')+' km';}
 function tieneCiudad(s){return /campana|c[aá]rdales|z[aá]rate|escobar|gar[ií]n/i.test(s);}
 function conCiudad(s){return tieneCiudad(s)?s:s+', '+CIUDAD;}
@@ -154,99 +151,77 @@ async function leerWeb(){
   return null;
 }
 
-/* ---------- Geocodificación (solo para calcular distancias): Nominatim y, de respaldo, Photon ---------- */
-var cola=Promise.resolve();
-function enCola(fn){var p=cola.then(fn);cola=p.catch(function(){});return p;}
+/* ---------- Google Maps: kilómetros y minutos por recorrido ---------- */
+var googleListo=null, claveRechazada=false;
+window.gm_authFailure=function(){claveRechazada=true;log('Google: la clave fue rechazada (revisá las restricciones y que estén habilitadas Maps JavaScript API y Routes API)');};
 
-function geoNominatim(q){
-  return enCola(async function(){
-    var url='https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=ar&viewbox=-59.30,-33.95,-58.70,-34.45&q='+encodeURIComponent(q);
-    var r=await fetch(url,{headers:{'Accept':'application/json'}});
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    var j=await r.json(); await sleep(1100);
-    return j&&j[0]?{lat:+j[0].lat,lon:+j[0].lon}:null;
+function cargarGoogle(){
+  if(googleListo) return googleListo;
+  googleListo=new Promise(function(resolve,reject){
+    if(window.google&&google.maps&&google.maps.importLibrary) return resolve();
+    window.__gmListo=function(){resolve();};
+    var s=document.createElement('script');
+    s.src='https://maps.googleapis.com/maps/api/js?key='+encodeURIComponent(GOOGLE_API_KEY)+'&v=weekly&loading=async&language=es&region=AR&callback=__gmListo';
+    s.async=true;
+    s.onerror=function(){googleListo=null;reject(new Error('no se pudo cargar Google Maps'));};
+    document.head.appendChild(s);
   });
-}
-async function geoPhoton(q){
-  var url='https://photon.komoot.io/api/?limit=1&lat=-34.165&lon=-58.96&bbox=-59.30,-34.45,-58.70,-33.95&q='+encodeURIComponent(q);
-  var r=await fetch(url); if(!r.ok) throw new Error('HTTP '+r.status);
-  var j=await r.json(); var c=j&&j.features&&j.features[0]&&j.features[0].geometry.coordinates;
-  return c?{lat:+c[1],lon:+c[0]}:null;
+  return googleListo;
 }
 
-function variantes(dir){
-  var base=dir.trim(), out=[];
-  out.push({q:conCiudad(base),aprox:false});
-  var sinIni=base.replace(/^\s*(?:[A-Za-zÁÉÍÓÚáéíóú]{1,2}\.\s*)+/,'');   // "O. Saavedra 321" -> "Saavedra 321"
-  if(sinIni && sinIni!==base) out.push({q:conCiudad(sinIni),aprox:false});
-  var calle=sinIni.replace(/\s+\d+.*$/,'');
-  if(calle && calle!==sinIni) out.push({q:conCiudad(calle),aprox:true});
-  return out;
-}
-
-var geoFallos=0, geoVacios=0;
-async function geocodificar(dir){
-  var key='geo3:'+dir.toLowerCase();
-  var c=lsGet(key); if(c) return c;
-  var vs=variantes(dir);
-  for(var i=0;i<vs.length;i++){
-    var motores=[['Nominatim',geoNominatim],['Photon',geoPhoton]];
-    for(var k=0;k<motores.length;k++){
-      try{
-        var r=await motores[k][1](vs[i].q);
-        if(r && haversine(r,CENTRO)<40){
-          r.aprox=vs[i].aprox; lsSet(key,r);
-          log('Geo: "'+dir+'" → '+motores[k][0]+' ('+vs[i].q+')'+(r.aprox?' solo calle':''));
-          return r;
-        }
-        geoVacios++;
-        log('Geo: '+motores[k][0]+' sin resultado para "'+vs[i].q+'"');
-      }catch(e){geoFallos++;log('Geo: '+motores[k][0]+' falló para "'+vs[i].q+'" ('+(e&&e.message||e)+')');}
-    }
-  }
-  return null;
+async function calcularRutas(o){
+  await cargarGoogle();
+  var lib=await google.maps.importLibrary('routes');
+  var fs=datos.farmacias;
+  var req={
+    origins:[o.valor],
+    destinations:fs.map(function(f){return conCiudad(f.dir);}),
+    travelMode:'DRIVING',
+    fields:['distanceMeters','durationMillis','condition'],
+    language:'es', region:'ar'
+  };
+  var res=await lib.RouteMatrix.computeRouteMatrix(req);
+  var items=res.matrix.rows[0].items;
+  o.rutas={};
+  fs.forEach(function(f,i){
+    var it=items[i];
+    if(it && it.condition!=='ROUTE_NOT_FOUND' && it.distanceMeters!=null){
+      o.rutas[f.dir]={km:it.distanceMeters/1000, min:(it.durationMillis||0)/60000};
+    } else log('Ruta: sin resultado para "'+f.dir+'"'+(it&&it.error?' ('+it.error.message+')':''));
+  });
+  return Object.keys(o.rutas).length===fs.length;
 }
 
 /* ---------- Estado y render ---------- */
-var datos=SNAPSHOT, origen=null;   // origen = {texto, lat?, lon?}
+var datos=SNAPSHOT, origen=null;   // origen = {texto, valor, rutas?}
 
 function armarLista(){
   var lista=datos.farmacias.map(function(f,i){return Object.assign({idx:i},f);});
-  if(origen && origen.lat!=null){
-    lista.forEach(function(f){
-      f.km=f.pos?haversine(origen,f.pos):null;                 // línea recta (solo de respaldo)
-      f.ruta=(origen.rutas&&origen.rutas[f.dir])||null;        // kilómetros por recorrido
-    });
-    var clave=function(f){return f.ruta?f.ruta.km:(f.km!=null?1000+f.km:null);};
+  if(origen && origen.rutas){
+    lista.forEach(function(f){f.ruta=origen.rutas[f.dir]||null;});
     lista.sort(function(a,b){
-      var ka=clave(a),kb=clave(b);
-      if(ka==null&&kb==null) return a.idx-b.idx;
-      if(ka==null) return 1; if(kb==null) return -1;
-      return ka-kb;
+      if(!a.ruta&&!b.ruta) return a.idx-b.idx;
+      if(!a.ruta) return 1; if(!b.ruta) return -1;
+      return a.ruta.km-b.ruta.km;
     });
   }
   return lista;
 }
 
 function render(){
-  var lista=armarLista(), conCoords=origen&&origen.lat!=null;
+  var lista=armarLista();
   $('lista').innerHTML=lista.map(function(f,i){
-    var mejor=conCoords&&i===0&&(f.ruta||f.km!=null);
+    var mejor=origen&&origen.rutas&&i===0&&f.ruta;
     var destino=mapsQ(f.dir);
     var org=origen?encodeURIComponent(origen.texto):'';
-    // con dirección cargada, el mapa muestra la ruta desde ahí; si no, solo la ubicación de la farmacia
+    // con dirección cargada el mapa muestra la ruta desde ahí; si no, solo la ubicación de la farmacia
     var embed=origen
       ? 'https://maps.google.com/maps?saddr='+org+'&daddr='+destino+'&hl=es&output=embed'
       : 'https://maps.google.com/maps?q='+destino+'&z=16&hl=es&output=embed';
     var comoLlegar='https://www.google.com/maps/dir/?api=1&destination='+destino+(origen?'&origin='+org:'');
-    var dist='';
-    if(conCoords){
-      dist=f.ruta
-        ? '<p class="dist">'+fmtDist(f.ruta.km)+' <small>por recorrido · ~'+Math.max(1,Math.round(f.ruta.min))+' min en auto'+(f.aprox?' (aprox.: ubiqué solo la calle)':'')+'</small></p>'
-        : f.km!=null
-          ? '<p class="dist">'+fmtDist(f.km)+' <small>en línea recta (no pude calcular el recorrido)</small></p>'
-          : '<p class="dist"><small>No pude ubicar esta dirección para medir la distancia</small></p>';
-    }
+    var dist=f.ruta
+      ? '<p class="dist">'+fmtDist(f.ruta.km)+' <small>por recorrido · ~'+Math.max(1,Math.round(f.ruta.min))+' min en auto</small></p>'
+      : '';
     return '<article class="card'+(mejor?' best':'')+'">'
       +'<div class="head">'+(mejor?'<span class="badge">La más cercana</span><br>':'')
       +'<h2>'+esc(f.nombre)+'</h2>'
@@ -270,70 +245,40 @@ function pintarCabecera(fuente){
   else {est.className='status warn';est.textContent='⚠ No pude leer la web y el dato guardado es de otra fecha: puede estar desactualizado';}
 }
 
-var ubicando=null;
-function ubicarFarmacias(){
-  if(ubicando) return ubicando;
-  ubicando=(async function(){
-    var fs=datos.farmacias;
-    for(var i=0;i<fs.length;i++){
-      if(fs[i].pos) continue;
-      var p=await geocodificar(fs[i].dir);
-      if(p){fs[i].pos={lat:p.lat,lon:p.lon};fs[i].aprox=!!p.aprox;}
-    }
-  })().then(function(){ubicando=null;},function(){ubicando=null;});
-  return ubicando;
-}
-
-async function buscar(pos,texto){
-  origen={texto:texto};
-  if(pos){origen.lat=pos.lat;origen.lon=pos.lon;}
+async function buscar(valor,texto){
+  var o={texto:texto,valor:valor};
+  origen=o;
   render();   // los mapas pasan a mostrar la ruta desde tu ubicación
-  if(!pos){
-    msg('No pude calcular cuál queda más cerca (el buscador de direcciones no respondió), pero cada mapa muestra la ruta y la distancia desde tu dirección.',true);
+  if(!GOOGLE_API_KEY){
+    msg('Falta la clave de Google para ordenar por cercanía. Mirá la ruta, los km y los minutos en cada mapa.',true);
     return;
   }
   msg('Calculando el recorrido hasta cada farmacia…');
-  await ubicarFarmacias();
-  var rutasOk=false;
-  try{rutasOk=await calcularRutas();}catch(e){log('Ruta: falló ('+(e&&e.message||e)+')');}
+  var ok=false;
+  try{ ok=await calcularRutas(o); }
+  catch(e){ log('Ruta: falló ('+(e&&e.message||e)+')'); }
+  if(origen!==o) return;   // se hizo otra búsqueda mientras tanto
   render();
-  var sin=datos.farmacias.filter(function(f){return !f.pos;}).length;
-  if(sin===datos.farmacias.length) msg('No pude medir distancias, pero cada mapa muestra la ruta desde tu ubicación.',true);
-  else if(!rutasOk) msg('No pude calcular los kilómetros de recorrido; las ordené en línea recta (aproximado). Cada mapa muestra la ruta real.',true);
-  else msg(sin?('No pude ubicar '+sin+' farmacia(s); aparecen al final.'):'Listo: ordenadas por kilómetros de recorrido en auto, de la más cercana a la más lejana.');
+  if(ok) msg('Listo: ordenadas por kilómetros de recorrido en auto, de la más cercana a la más lejana.');
+  else if(claveRechazada) msg('Google rechazó la clave. Mirá «Detalles técnicos» al pie; mientras tanto cada mapa muestra la ruta.',true);
+  else msg('No pude calcular el recorrido de todas las farmacias. Cada mapa muestra la ruta, los km y los minutos.',true);
 }
 
-/* Kilómetros por calle (OSRM, sobre datos de OpenStreetMap) desde el origen hasta cada farmacia */
-async function calcularRutas(){
-  var o=origen, fs=datos.farmacias.filter(function(f){return f.pos;});
-  if(!o||o.lat==null||!fs.length) return false;
-  o.rutas={};
-  await Promise.all(fs.map(async function(f){
-    var url='https://router.project-osrm.org/route/v1/driving/'
-      +o.lon.toFixed(6)+','+o.lat.toFixed(6)+';'+f.pos.lon.toFixed(6)+','+f.pos.lat.toFixed(6)+'?overview=false';
-    try{
-      var j=JSON.parse(await traerConTimeout(url,10000));
-      if(j.code==='Ok'&&j.routes&&j.routes[0]){o.rutas[f.dir]={km:j.routes[0].distance/1000,min:j.routes[0].duration/60};}
-      else log('Ruta: sin resultado para '+f.dir+' ('+j.code+')');
-    }catch(e){log('Ruta: falló '+f.dir+' ('+(e&&e.message||e)+')');}
-  }));
-  return Object.keys(o.rutas).length===fs.length;
-}
-
-async function porDireccion(){
+function porDireccion(){
   var dir=$('dir').value.trim();
   if(!dir){msg('Escribí una dirección primero.',true);return;}
-  msg('Buscando tu dirección…');
-  geoFallos=0; geoVacios=0;
-  var p=await geocodificar(dir);
-  buscar(p,conCiudad(dir));
+  var t=conCiudad(dir);
+  buscar(t,t);
 }
 
 function porGPS(){
   if(!navigator.geolocation){msg('Este navegador no permite usar la ubicación.',true);return;}
   msg('Pidiendo tu ubicación…');
   navigator.geolocation.getCurrentPosition(
-    function(g){buscar({lat:g.coords.latitude,lon:g.coords.longitude},g.coords.latitude+','+g.coords.longitude);},
+    function(g){
+      var lat=g.coords.latitude, lng=g.coords.longitude;
+      buscar({lat:lat,lng:lng}, lat.toFixed(6)+','+lng.toFixed(6));
+    },
     function(){msg('No pude obtener la ubicación. Escribí tu dirección a mano.',true);},
     {enableHighAccuracy:true,timeout:10000}
   );
@@ -348,14 +293,12 @@ $('gps').addEventListener('click',porGPS);
   var guardado=lsGet('farmacias:ultimo');
   if(guardado&&guardado.farmacias&&guardado.farmacias.length) datos=guardado;
   pintarCabecera(null); render();
-  ubicarFarmacias();                       // en segundo plano, para tener las distancias listas
   var web=await leerWeb();
   if(web){
-    await (ubicando||Promise.resolve());
     var firma=function(d){return d.farmacias.map(function(f){return f.nombre+'|'+f.dir+'|'+f.tel;}).join(';');};
     lsSet('farmacias:ultimo',web);
     if(firma(web)===firma(datos)){datos.iso=web.iso;datos.texto=web.texto;}   // mismas farmacias: no recargo los mapas
-    else {datos=web; render(); ubicarFarmacias();}
+    else {datos=web; render(); if(origen&&origen.valor) buscar(origen.valor,origen.texto);}
     pintarCabecera('web');
   } else pintarCabecera(null);
 })();
