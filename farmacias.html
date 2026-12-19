@@ -60,7 +60,7 @@ pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);bor
 
   <footer>
     Datos tomados de <a href="https://www.campananoticias.com/farmacias.php" target="_blank" rel="noopener">Campana Noticias</a>; se vuelven a pedir cada vez que abrís esta página.
-    La distancia es en línea recta y aproximada; con tu dirección cargada, cada mapa muestra además la ruta real desde ahí.
+    Los kilómetros se calculan por recorrido en auto (OSRM, datos de OpenStreetMap) y pueden diferir un poco de lo que marca Google; con tu dirección cargada, cada mapa muestra además la ruta desde ahí.
     Conviene llamar antes de ir para confirmar que esté abierta.
     <details><summary>Detalles técnicos (para diagnóstico)</summary><pre id="diag">—</pre></details>
   </footer>
@@ -213,11 +213,16 @@ var datos=SNAPSHOT, origen=null;   // origen = {texto, lat?, lon?}
 function armarLista(){
   var lista=datos.farmacias.map(function(f,i){return Object.assign({idx:i},f);});
   if(origen && origen.lat!=null){
-    lista.forEach(function(f){f.km=f.pos?haversine(origen,f.pos):null;});
+    lista.forEach(function(f){
+      f.km=f.pos?haversine(origen,f.pos):null;                 // línea recta (solo de respaldo)
+      f.ruta=(origen.rutas&&origen.rutas[f.dir])||null;        // kilómetros por recorrido
+    });
+    var clave=function(f){return f.ruta?f.ruta.km:(f.km!=null?1000+f.km:null);};
     lista.sort(function(a,b){
-      if(a.km==null&&b.km==null) return a.idx-b.idx;
-      if(a.km==null) return 1; if(b.km==null) return -1;
-      return a.km-b.km;
+      var ka=clave(a),kb=clave(b);
+      if(ka==null&&kb==null) return a.idx-b.idx;
+      if(ka==null) return 1; if(kb==null) return -1;
+      return ka-kb;
     });
   }
   return lista;
@@ -226,7 +231,7 @@ function armarLista(){
 function render(){
   var lista=armarLista(), conCoords=origen&&origen.lat!=null;
   $('lista').innerHTML=lista.map(function(f,i){
-    var mejor=conCoords&&i===0&&f.km!=null;
+    var mejor=conCoords&&i===0&&(f.ruta||f.km!=null);
     var destino=mapsQ(f.dir);
     var org=origen?encodeURIComponent(origen.texto):'';
     // con dirección cargada, el mapa muestra la ruta desde ahí; si no, solo la ubicación de la farmacia
@@ -236,9 +241,11 @@ function render(){
     var comoLlegar='https://www.google.com/maps/dir/?api=1&destination='+destino+(origen?'&origin='+org:'');
     var dist='';
     if(conCoords){
-      dist=f.km!=null
-        ? '<p class="dist">'+fmtDist(f.km)+' <small>en línea recta'+(f.aprox?' (aprox.: ubiqué solo la calle)':'')+'</small></p>'
-        : '<p class="dist"><small>No pude ubicar esta dirección para medir la distancia</small></p>';
+      dist=f.ruta
+        ? '<p class="dist">'+fmtDist(f.ruta.km)+' <small>por recorrido · ~'+Math.max(1,Math.round(f.ruta.min))+' min en auto'+(f.aprox?' (aprox.: ubiqué solo la calle)':'')+'</small></p>'
+        : f.km!=null
+          ? '<p class="dist">'+fmtDist(f.km)+' <small>en línea recta (no pude calcular el recorrido)</small></p>'
+          : '<p class="dist"><small>No pude ubicar esta dirección para medir la distancia</small></p>';
     }
     return '<article class="card'+(mejor?' best':'')+'">'
       +'<div class="head">'+(mejor?'<span class="badge">La más cercana</span><br>':'')
@@ -285,12 +292,32 @@ async function buscar(pos,texto){
     msg('No pude calcular cuál queda más cerca (el buscador de direcciones no respondió), pero cada mapa muestra la ruta y la distancia desde tu dirección.',true);
     return;
   }
-  msg('Calculando distancias…');
+  msg('Calculando el recorrido hasta cada farmacia…');
   await ubicarFarmacias();
+  var rutasOk=false;
+  try{rutasOk=await calcularRutas();}catch(e){log('Ruta: falló ('+(e&&e.message||e)+')');}
   render();
   var sin=datos.farmacias.filter(function(f){return !f.pos;}).length;
   if(sin===datos.farmacias.length) msg('No pude medir distancias, pero cada mapa muestra la ruta desde tu ubicación.',true);
-  else msg(sin?('No pude ubicar '+sin+' farmacia(s); aparecen al final.'):'Listo: ordenadas de la más cercana a la más lejana.');
+  else if(!rutasOk) msg('No pude calcular los kilómetros de recorrido; las ordené en línea recta (aproximado). Cada mapa muestra la ruta real.',true);
+  else msg(sin?('No pude ubicar '+sin+' farmacia(s); aparecen al final.'):'Listo: ordenadas por kilómetros de recorrido en auto, de la más cercana a la más lejana.');
+}
+
+/* Kilómetros por calle (OSRM, sobre datos de OpenStreetMap) desde el origen hasta cada farmacia */
+async function calcularRutas(){
+  var o=origen, fs=datos.farmacias.filter(function(f){return f.pos;});
+  if(!o||o.lat==null||!fs.length) return false;
+  o.rutas={};
+  await Promise.all(fs.map(async function(f){
+    var url='https://router.project-osrm.org/route/v1/driving/'
+      +o.lon.toFixed(6)+','+o.lat.toFixed(6)+';'+f.pos.lon.toFixed(6)+','+f.pos.lat.toFixed(6)+'?overview=false';
+    try{
+      var j=JSON.parse(await traerConTimeout(url,10000));
+      if(j.code==='Ok'&&j.routes&&j.routes[0]){o.rutas[f.dir]={km:j.routes[0].distance/1000,min:j.routes[0].duration/60};}
+      else log('Ruta: sin resultado para '+f.dir+' ('+j.code+')');
+    }catch(e){log('Ruta: falló '+f.dir+' ('+(e&&e.message||e)+')');}
+  }));
+  return Object.keys(o.rutas).length===fs.length;
 }
 
 async function porDireccion(){
